@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Telegram bot: send a link, get the video (MP4) or the audio (MP3)."""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+LOG = logging.getLogger("dlbot")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+API_BASE = os.environ.get("TG_API_BASE", "https://api.telegram.org").rstrip("/")
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/dlbot"))
+
+UPLOAD_LIMIT = int(os.environ.get("UPLOAD_LIMIT_MB", "50")) * 1024 * 1024
+MAX_UPLOAD = UPLOAD_LIMIT - 1024 * 1024          # leave room for form overhead
+MAX_URLS = int(os.environ.get("MAX_URLS", "3"))
+PROBE_TIMEOUT = 120
+DOWNLOAD_TIMEOUT = 1800
+AUDIO_EXTS = {"mp3", "m4a", "aac", "opus", "ogg", "oga", "wav", "flac", "wma"}
+VIDEO_FORMAT = "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[ext=mp4]/b"
+URL_RE = re.compile(r"https?://[^\s<>\"'\]]+")
+
+T = {
+    "start": (
+        "ابعتلي أي لينك وأنا هنزّلهولك.\n\n"
+        "فيديو MP4 أو صوت MP3، ولو اللينك فيه الاتنين هسألك تحب أنهي.\n\n"
+        "بيقبل اللينك في رسالة أو في رسالة معمول لها فوروارد."
+    ),
+    "no_url": "ابعتلي اللينك نفسه مع الرسالة، مفيش لينك في الكلام.",
+    "probing": "🔎 بشوف اللينك…",
+    "choose": "تحب أنزّل إيه؟",
+    "btn_video": "🎬 فيديو MP4",
+    "btn_audio": "🎵 صوت MP3",
+    "dl_video": "⏳ بنزّل الفيديو…",
+    "dl_audio": "⏳ بنزّل الصوت…",
+    "up_video": "📤 برفع الفيديو…",
+    "up_audio": "📤 برفع الصوت…",
+    "probe_fail": "❌ مقدرتش أفتح اللينك ده.",
+    "too_big": "الفيديو حجمه {size}، وتليجرام بيسمح بحد أقصى {limit} للبوت.",
+    "too_big_offer": "تحب أبعتهالك صوت MP3 بدل منه؟",
+    "btn_send_audio": "🎵 ابعت الصوت",
+    "audio_too_big": "الصوت حجمه {size} وده أكبر من حد تليجرام، هبعته على أجزاء.",
+    "too_old": "الاختيار ده انتهى، ابعت اللينك تاني.",
+    "download_fail": "❌ التحميل فشل.",
+    "done": "✅",
+    "busy": "⏳ عندك تحميل شغال، استنى لما يخلص.",
+}
+
+
+class DownloadError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- helpers
+def extract_urls(text: str) -> list[str]:
+    if not text:
+        return []
+    out = []
+    for raw in URL_RE.findall(text):
+        url = raw.rstrip(").,;:!؟،")
+        if url not in out:
+            out.append(url)
+    return out[:MAX_URLS]
+
+
+def human_size(n: float) -> str:
+    for unit in ("بايت", "كيلو", "ميجا", "جيجا"):
+        if n < 1024 or unit == "جيجا":
+            return f"{n:.0f} {unit}" if unit == "بايت" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} جيجا"
+
+
+def pick_kind(info: dict) -> str:
+    """Return 'both', 'video' or 'audio' for a yt-dlp info dict."""
+    formats = info.get("formats") or []
+    has_v = any(f.get("vcodec") not in (None, "none") for f in formats)
+    has_a = any(f.get("acodec") not in (None, "none") for f in formats)
+    if has_v and has_a:
+        return "both"
+    if has_v:
+        return "video"
+    if has_a:
+        return "audio"
+    ext = (info.get("ext") or "").lower()
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if info.get("vcodec") not in (None, "none"):
+        return "video"
+    return "both"
+
+
+def audio_bitrates(size: int) -> list[int]:
+    """Bitrates to retry with when an MP3 is over the upload limit."""
+    return [96, 64] if size > MAX_UPLOAD else []
+
+
+def parts_needed(size: int) -> int:
+    if size <= MAX_UPLOAD:
+        return 1
+    return max(2, math.ceil(size / (MAX_UPLOAD * 0.95)))
+
+
+def clean_error(stderr: str) -> str:
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    for line in reversed(lines):
+        if line.startswith("ERROR:"):
+            return line[6:].strip()[:400]
+    return (lines[-1][:400] if lines else "سبب غير معروف")
+
+
+# ---------------------------------------------------------------- telegram api
+def _multipart(fields: dict, files: list) -> tuple[bytes, str]:
+    boundary = "----dlbot" + uuid.uuid4().hex
+    b = boundary.encode()
+    out = bytearray()
+    for k, v in fields.items():
+        if v is None:
+            continue
+        out += b"--" + b + b"\r\n"
+        out += f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode()
+        out += str(v).encode() + b"\r\n"
+    for name, filename, data, ctype in files:
+        out += b"--" + b + b"\r\n"
+        out += f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode()
+        out += f"Content-Type: {ctype}\r\n\r\n".encode()
+        out += data + b"\r\n"
+    out += b"--" + b + b"--\r\n"
+    return bytes(out), f"multipart/form-data; boundary={boundary}"
+
+
+def api(method: str, params: dict | None = None, files: list | None = None, timeout: int = 120) -> dict:
+    url = f"{API_BASE}/bot{TOKEN}/{method}"
+    last = None
+    for attempt in range(3):
+        try:
+            if files:
+                body, ctype = _multipart(params or {}, files)
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read().decode())
+            data = json.dumps(params or {}).encode()
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            if e.code in (400, 403, 404):
+                raise DownloadError(f"{method}: {body[:300]}") from None
+            last = e
+        except Exception as e:  # network hiccup: retry
+            last = e
+        time.sleep(1.5 * (attempt + 1))
+    raise DownloadError(f"{method} failed: {last}")
+
+
+def send_message(chat_id, text, reply_markup=None, reply_to=None) -> dict:
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if reply_markup:
+        params["reply_markup"] = json.dumps(reply_markup)
+    if reply_to:
+        params["reply_to_message_id"] = reply_to
+    return api("sendMessage", params)
+
+
+def edit_message(chat_id, message_id, text, reply_markup=None) -> None:
+    params = {"chat_id": chat_id, "message_id": message_id, "text": text,
+              "disable_web_page_preview": True}
+    if reply_markup:
+        params["reply_markup"] = json.dumps(reply_markup)
+    try:
+        api("editMessageText", params)
+    except DownloadError:
+        pass
+
+
+# ---------------------------------------------------------------- yt-dlp
+def ytdlp() -> list[str]:
+    exe = shutil.which("yt-dlp")
+    return [exe] if exe else [sys.executable, "-m", "yt_dlp"]
+
+
+def _ytdlp_common() -> list[str]:
+    args = ["--no-warnings", "--no-progress", "--socket-timeout", "20", "--retries", "3"]
+    cookies = os.environ.get("YTDLP_COOKIES_FILE")
+    if cookies and Path(cookies).exists():
+        args += ["--cookies", cookies]
+    proxy = os.environ.get("YTDLP_PROXY")
+    if proxy:
+        args += ["--proxy", proxy]
+    return args
+
+
+def probe(url: str) -> dict:
+    cmd = ytdlp() + ["-J", "--no-playlist"] + _ytdlp_common() + [url]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise DownloadError("الموقع مبيردّش") from None
+    if p.returncode != 0 or not p.stdout.strip():
+        raise DownloadError(clean_error(p.stderr))
+    try:
+        info = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        raise DownloadError("رد غير مفهوم من الموقع") from None
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise DownloadError("اللينك قائمة تشغيل فاضية")
+        info = entries[0]
+    return info
+
+
+def download(url: str, kind: str, dest: Path, bitrate: int | None = None) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = ytdlp() + ["--no-playlist", "--newline"] + _ytdlp_common()
+    cmd += ["-o", str(dest / "media.%(ext)s")]
+    if kind == "audio":
+        cmd += ["-x", "--audio-format", "mp3"]
+        cmd += ["--audio-quality", f"{bitrate}k" if bitrate else "0"]
+    else:
+        cmd += ["-f", VIDEO_FORMAT, "--merge-output-format", "mp4"]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=DOWNLOAD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise DownloadError("التحميل أخد وقت أطول من المسموح") from None
+    if p.returncode != 0:
+        raise DownloadError(clean_error(p.stderr))
+    files = [f for f in dest.iterdir() if f.is_file() and f.suffix not in (".part", ".ytdl")]
+    if not files:
+        raise DownloadError("مفيش ملف نزل")
+    return max(files, key=lambda f: f.stat().st_size)
+
+
+def media_duration(path: Path) -> int:
+    try:
+        p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
+        return int(float(p.stdout.strip() or 0))
+    except Exception:
+        return 0
+
+
+def split_file(path: Path, dest: Path) -> list[Path]:
+    parts = parts_needed(path.stat().st_size)
+    dur = media_duration(path) or parts * 60
+    seg = max(30, int(dur / parts) + 1)
+    dest.mkdir(parents=True, exist_ok=True)
+    pattern = str(dest / f"part_%03d{path.suffix}")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-c", "copy",
+                    "-f", "segment", "-segment_time", str(seg), "-reset_timestamps", "1", pattern],
+                   capture_output=True, timeout=1800, check=True)
+    return sorted(dest.glob(f"part_*{path.suffix}"))
+
+
+# ---------------------------------------------------------------- sending
+def send_media(chat_id: int, path: Path, kind: str, caption: str, info: dict, reply_to=None) -> None:
+    size = path.stat().st_size
+    data = path.read_bytes()
+    duration = info.get("duration") or media_duration(path) or None
+    title = (info.get("title") or "الصوت")[:120]
+    fields = {"chat_id": chat_id, "caption": caption[:1000]}
+    if reply_to:
+        fields["reply_to_message_id"] = reply_to
+    if kind == "video":
+        fields.update({"supports_streaming": "true"})
+        if duration:
+            fields["duration"] = int(duration)
+        if info.get("width"):
+            fields["width"] = int(info["width"])
+        if info.get("height"):
+            fields["height"] = int(info["height"])
+        mime = "video/mp4"
+        method, field = "sendVideo", "video"
+    elif kind == "audio":
+        fields.update({"title": title, "performer": (info.get("uploader") or "")[:120]})
+        if duration:
+            fields["duration"] = int(duration)
+        mime = "audio/mpeg"
+        method, field = "sendAudio", "audio"
+    else:
+        mime = "application/octet-stream"
+        method, field = "sendDocument", "document"
+    try:
+        api(method, fields, [(field, path.name, data, mime)], timeout=600)
+        LOG.info("sent %s %s (%d bytes) to %s", method, path.name, size, chat_id)
+    except DownloadError as e:
+        LOG.warning("%s failed (%s); falling back to document", method, e)
+        api("sendDocument", {"chat_id": chat_id, "caption": caption[:1000]},
+            [("document", path.name, data, "application/octet-stream")], timeout=600)
+
+
+# ---------------------------------------------------------------- bot
+class Bot:
+    def __init__(self) -> None:
+        self.offset = 0
+        self.pending: dict[str, dict] = {}
+        self.pool = ThreadPoolExecutor(max_workers=int(os.environ.get("WORKERS", "3")))
+        self.lock = threading.Lock()
+
+    # -- plumbing
+    def run(self) -> None:
+        LOG.info("bot started (api=%s)", API_BASE)
+        while True:
+            try:
+                res = api("getUpdates", {"offset": self.offset, "timeout": 30,
+                                         "allowed_updates": ["message", "callback_query"]},
+                          timeout=60)
+            except Exception as e:
+                LOG.warning("getUpdates: %s", e)
+                time.sleep(5)
+                continue
+            for upd in res.get("result", []):
+                self.offset = upd["update_id"] + 1
+                try:
+                    if "message" in upd:
+                        self.on_message(upd["message"])
+                    elif "callback_query" in upd:
+                        self.on_callback(upd["callback_query"])
+                except Exception:
+                    LOG.exception("update failed: %s", upd.get("update_id"))
+
+    # -- handlers
+    def on_message(self, msg: dict) -> None:
+        chat_id = msg["chat"]["id"]
+        text = msg.get("text") or msg.get("caption") or ""
+        if text.strip().lower() in ("/start", "/help", "start"):
+            send_message(chat_id, T["start"], reply_to=msg.get("message_id"))
+            return
+        urls = extract_urls(text)
+        if not urls:
+            send_message(chat_id, T["no_url"], reply_to=msg.get("message_id"))
+            return
+        for url in urls:
+            self.pool.submit(self.handle_url, chat_id, url, msg.get("message_id"))
+
+    def handle_url(self, chat_id: int, url: str, reply_to=None) -> None:
+        status = None
+        try:
+            status = send_message(chat_id, T["probing"], reply_to=reply_to).get("result", {}).get("message_id")
+        except Exception:
+            pass
+        try:
+            info = probe(url)
+        except DownloadError as e:
+            msg = f"{T['probe_fail']}\n{e}"
+            if status:
+                edit_message(chat_id, status, msg)
+            else:
+                send_message(chat_id, msg)
+            return
+        kind = pick_kind(info)
+        title = (info.get("title") or url)[:120]
+        if kind == "both":
+            pid = uuid.uuid4().hex[:8]
+            with self.lock:
+                self.pending[pid] = {"url": url, "info": info, "title": title, "ts": time.time()}
+            keyboard = {"inline_keyboard": [[
+                {"text": T["btn_video"], "callback_data": f"d:{pid}:v"},
+                {"text": T["btn_audio"], "callback_data": f"d:{pid}:a"},
+            ]]}
+            text = f"🎬 {title}\n\n{T['choose']}"
+            if status:
+                edit_message(chat_id, status, text, keyboard)
+            else:
+                send_message(chat_id, text, keyboard)
+            return
+        if status:
+            edit_message(chat_id, status, T["dl_video"] if kind == "video" else T["dl_audio"])
+        self.pool.submit(self.do_download, chat_id, url, kind, info, status, reply_to)
+
+    def on_callback(self, cq: dict) -> None:
+        data = cq.get("data") or ""
+        chat_id = cq["message"]["chat"]["id"]
+        message_id = cq["message"]["message_id"]
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq["id"]})
+        except Exception:
+            pass
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
+        _, pid, what = parts
+        with self.lock:
+            job = self.pending.pop(pid, None)
+        if not job:
+            edit_message(chat_id, message_id, T["too_old"])
+            return
+        kind = "video" if what == "v" else "audio"
+        edit_message(chat_id, message_id, T["dl_video"] if kind == "video" else T["dl_audio"])
+        self.pool.submit(self.do_download, chat_id, job["url"], kind, job["info"], message_id, None)
+
+    def do_download(self, chat_id: int, url: str, kind: str, info: dict, status_id, reply_to) -> None:
+        work = WORK_DIR / uuid.uuid4().hex
+        try:
+            path = download(url, kind, work)
+            size = path.stat().st_size
+            title = (info.get("title") or "الملف")[:120]
+            if kind == "video" and size > MAX_UPLOAD:
+                if status_id:
+                    edit_message(chat_id, status_id, f"🎬 {title}\n\n{T['too_big'].format(size=human_size(size), limit=human_size(UPLOAD_LIMIT))}\n\n{T['too_big_offer']}",
+                                 {"inline_keyboard": [[{"text": T["btn_send_audio"], "callback_data": f"d:{self._remember(url, info)}:a"}]]})
+                else:
+                    send_message(chat_id, f"🎬 {title}\n\n{T['too_big'].format(size=human_size(size), limit=human_size(UPLOAD_LIMIT))}\n\n{T['too_big_offer']}",
+                                 {"inline_keyboard": [[{"text": T["btn_send_audio"], "callback_data": f"d:{self._remember(url, info)}:a"}]]})
+                return
+            if kind == "audio" and size > MAX_UPLOAD:
+                for br in audio_bitrates(size):
+                    LOG.info("audio too big (%d), retrying at %dk", size, br)
+                    for f in work.iterdir():
+                        f.unlink()
+                    path = download(url, "audio", work, bitrate=br)
+                    size = path.stat().st_size
+                    if size <= MAX_UPLOAD:
+                        break
+                if size > MAX_UPLOAD:
+                    if status_id:
+                        edit_message(chat_id, status_id, T["audio_too_big"].format(size=human_size(size)))
+                    pieces = split_file(path, work / "parts")
+                    for i, piece in enumerate(pieces, 1):
+                        send_media(chat_id, piece, "audio", f"🎧 {title} ({i}/{len(pieces)})", info, reply_to)
+                    if status_id:
+                        edit_message(chat_id, status_id, T["done"])
+                    return
+            if status_id:
+                edit_message(chat_id, status_id, T["up_video"] if kind == "video" else T["up_audio"])
+            caption = f"{'🎬' if kind == 'video' else '🎵'} {title}"[:1000]
+            send_media(chat_id, path, kind, caption, info, reply_to)
+            if status_id:
+                edit_message(chat_id, status_id, T["done"])
+        except DownloadError as e:
+            LOG.warning("download failed for %s: %s", url, e)
+            msg = f"{T['download_fail']}\n{e}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
+        except Exception as e:
+            LOG.exception("download crashed")
+            msg = f"{T['download_fail']}\n{str(e)[:300]}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _remember(self, url: str, info: dict) -> str:
+        pid = uuid.uuid4().hex[:8]
+        with self.lock:
+            self.pending[pid] = {"url": url, "info": info,
+                                 "title": (info.get("title") or url)[:120], "ts": time.time()}
+        return pid
+
+
+# ---------------------------------------------------------------- extras
+def health_server() -> None:
+    port = os.environ.get("PORT")
+    if not port:
+        return
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    ThreadingHTTPServer(("0.0.0.0", int(port)), H).serve_forever()
+
+
+def ytdlp_updater() -> None:
+    if os.environ.get("YTDLP_AUTOUPDATE", "1") != "1":
+        return
+    while True:
+        try:
+            p = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "yt-dlp"],
+                               capture_output=True, text=True, timeout=900)
+            v = subprocess.run(ytdlp() + ["--version"], capture_output=True, text=True, timeout=120)
+            LOG.info("yt-dlp update: rc=%s version=%s %s", p.returncode, v.stdout.strip(),
+                     (p.stderr or "").strip()[-200:])
+        except Exception as e:
+            LOG.warning("yt-dlp update failed: %s", e)
+        time.sleep(6 * 3600)
+
+
+def main() -> None:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    if not TOKEN:
+        LOG.error("BOT_TOKEN is not set. Waiting; set it and restart the service.")
+        threading.Thread(target=health_server, daemon=True).start()
+        while True:
+            time.sleep(60)
+    threading.Thread(target=health_server, daemon=True).start()
+    threading.Thread(target=ytdlp_updater, daemon=True).start()
+    Bot().run()
+
+
+if __name__ == "__main__":
+    main()
