@@ -505,8 +505,28 @@ def ytdlp_updater() -> None:
         time.sleep(6 * 3600)
 
 
+def run_selftest(url: str) -> None:
+    """Probe and download a known URL at startup, so a deploy can be checked from the logs."""
+    work = WORK_DIR / "selftest"
+    try:
+        info = probe(url)
+        LOG.info("selftest: probe ok title=%r kind=%s", (info.get("title") or "")[:60], pick_kind(info))
+        a = download(url, "audio", work)
+        LOG.info("selftest: audio ok %s %s bytes", a.name, a.stat().st_size)
+        v = download(url, "video", work)
+        LOG.info("selftest: video ok %s %s bytes", v.name, v.stat().st_size)
+        LOG.info("selftest: PASS")
+    except Exception as e:
+        LOG.error("selftest: FAIL %s", str(e)[:300])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> None:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
+    selftest_url = os.environ.get("SELFTEST_URL")
+    if selftest_url:
+        threading.Thread(target=run_selftest, args=(selftest_url,), daemon=True).start()
     if not TOKEN:
         LOG.error("BOT_TOKEN is not set. Waiting; set it and restart the service.")
         threading.Thread(target=health_server, daemon=True).start()
