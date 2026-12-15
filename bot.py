@@ -1029,17 +1029,23 @@ def pot_watchdog() -> None:
     server = "/opt/bgutil/server/build/main.js"
     if not os.path.exists(server):
         return
+    time.sleep(45)          # the provider needs a few seconds to boot
+    misses = 0
     while True:
         try:
             http_get("http://127.0.0.1:4416/ping", timeout=5)
+            misses = 0
         except Exception:
-            LOG.warning("pot provider not answering; restarting it")
-            try:
-                subprocess.Popen(["node", server, "--port", "4416"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception as e:
-                LOG.warning("pot provider restart failed: %s", str(e)[:150])
-        time.sleep(120)
+            misses += 1
+            if misses >= 2:
+                LOG.warning("pot provider not answering; restarting it")
+                try:
+                    subprocess.Popen(["node", server, "--port", "4416"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as e:
+                    LOG.warning("pot provider restart failed: %s", str(e)[:150])
+                misses = 0
+        time.sleep(90)
 
 
 def main() -> None:
