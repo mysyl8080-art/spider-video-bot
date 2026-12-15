@@ -1024,6 +1024,24 @@ def run_selftest(url: str) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def pot_watchdog() -> None:
+    """Keep the YouTube PO-token provider alive."""
+    server = "/opt/bgutil/server/build/main.js"
+    if not os.path.exists(server):
+        return
+    while True:
+        try:
+            http_get("http://127.0.0.1:4416/ping", timeout=5)
+        except Exception:
+            LOG.warning("pot provider not answering; restarting it")
+            try:
+                subprocess.Popen(["node", server, "--port", "4416"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                LOG.warning("pot provider restart failed: %s", str(e)[:150])
+        time.sleep(120)
+
+
 def main() -> None:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     selftest_url = os.environ.get("SELFTEST_URL")
@@ -1117,6 +1135,7 @@ def main() -> None:
             time.sleep(60)
     threading.Thread(target=health_server, daemon=True).start()
     threading.Thread(target=ytdlp_updater, daemon=True).start()
+    threading.Thread(target=pot_watchdog, daemon=True).start()
     Bot().run()
 
 
