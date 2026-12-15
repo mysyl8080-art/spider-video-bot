@@ -231,7 +231,7 @@ def _ytdlp_common() -> list[str]:
     return args
 
 
-YT_CLIENTS = ["default", "tv", "android_vr", "web_embedded", "ios"]
+YT_CLIENTS = ["default", "tv", "android_vr", "ios"]
 YT_CLIENT_OK = None
 
 
@@ -280,7 +280,21 @@ def restart_pot_provider() -> None:
     if not os.path.exists(server):
         return
     try:
-        subprocess.run(["pkill", "-f", "bgutil"], capture_output=True, timeout=20)
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit() or int(entry) == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                    cmd = fh.read().decode("utf-8", "replace")
+            except Exception:
+                continue
+            parts = [x for x in cmd.split("\x00") if x]
+            if len(parts) >= 2 and parts[0].endswith("node") and "main.js" in parts[1] and int(entry) > 1:
+                try:
+                    os.kill(int(entry), 15)
+                    LOG.info("pot provider: killed pid %s", entry)
+                except Exception:
+                    pass
         time.sleep(2)
         subprocess.Popen(["node", server, "--port", "4416"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
