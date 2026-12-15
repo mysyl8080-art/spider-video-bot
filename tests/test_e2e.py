@@ -140,6 +140,39 @@ class TestEndToEnd(unittest.TestCase):
         self.assertGreater(media["bytes"], 20000)
         self.assertIn(b"JFIF", media["raw"][:600] + media["raw"][-2000:] + media["raw"], "not a jpeg")
 
+    def test_tiktok_photo_offers_two_buttons(self):
+        url = "https://www.tiktok.com/@ahmedkhamis12_/photo/7711119973669768455?_r=1&_t=ZS-9BedEgMawGv"
+        fake = fake_telegram.FakeTelegram(self.media_base, [{"message_id": 1, "chat": {"id": 7}, "text": url}])
+        port = fake.start()
+        proc = run_bot(port, Path(f"/tmp/build/work-{time.time_ns()}"))
+        try:
+            end = time.time() + 120
+            asked = None
+            while time.time() < end and not asked:
+                asked = next((x for x in fake.sent if x.get("buttons")), None)
+                time.sleep(0.2)
+        finally:
+            stop(proc)
+            fake.stop()
+        self.assertIsNotNone(asked, "bot never offered the photo/video choice")
+        self.assertEqual(len(asked["buttons"]), 2)
+        self.assertTrue(asked["buttons"][0].startswith("p:") and asked["buttons"][1].startswith("p:"))
+
+    def test_tiktok_photo_video_button_builds_mp4(self):
+        url = "https://www.tiktok.com/@ahmedkhamis12_/photo/7711119973669768455?_r=1&_t=ZS-9BedEgMawGv"
+        fake = fake_telegram.FakeTelegram(self.media_base, [{"message_id": 1, "chat": {"id": 7}, "text": url}],
+                                          choice_index=1)
+        port = fake.start()
+        proc = run_bot(port, Path(f"/tmp/build/work-{time.time_ns()}"))
+        try:
+            media = fake.wait_media(240)
+        finally:
+            stop(proc)
+            fake.stop()
+        self.assertIsNotNone(media, "no video came back from the video button")
+        self.assertEqual(media["method"], "sendVideo")
+        self.assertIn(b"ftyp", media["raw"][:4000] + media["raw"][-4000:])
+
     def test_no_link_message(self):
         msg = {"message_id": 1, "chat": {"id": 7}, "text": "ازيك"}
         fake = fake_telegram.FakeTelegram(self.media_base, [msg])
