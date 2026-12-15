@@ -51,6 +51,11 @@ T = {
     "up_video": "📤 برفع الفيديو…",
     "up_audio": "📤 برفع الصوت…",
     "dl_photos": "⏳ بنزّل {n} صور…",
+    "btn_photos": "🖼 صور",
+    "btn_slideshow": "🎬 فيديو",
+    "choose_photos": "تحب أنزّلها إزاي؟",
+    "build_video": "⏳ بجمّع الفيديو…",
+    "no_music": "من غير صوت",
     "up_photos": "📤 برفع الصور…",
     "probe_fail": "❌ مقدرتش أفتح اللينك ده.",
     "too_big": "الفيديو حجمه {size}، وتليجرام بيسمح بحد أقصى {limit} للبوت.",
@@ -313,6 +318,49 @@ BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
+def _image_size(path: Path) -> tuple[int, int]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+                         capture_output=True, text=True, timeout=60).stdout.strip()
+    try:
+        w, h = out.split(",")[:2]
+        return int(w), int(h)
+    except Exception:
+        return 1080, 1920
+
+
+def build_slideshow(images: list[Path], music: Path | None, out: Path, seconds: float = 3.0) -> Path:
+    """Turn the post's images into one video, in order, a few seconds each."""
+    w, h = _image_size(images[0])
+    scale = min(1.0, 1080.0 / max(w, h))
+    W = max(2, int(w * scale) // 2 * 2)
+    H = max(2, int(h * scale) // 2 * 2)
+    lst = out.parent / "list.txt"
+    with open(lst, "w") as f:
+        for p in images:
+            f.write(f"file '{p}'\nduration {seconds}\n")
+        f.write(f"file '{images[-1]}'\n")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+           "-vf", (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                   f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"),
+           "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "25",
+           "-movflags", "+faststart", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0 or not out.exists():
+        raise DownloadError(f"ffmpeg: {clean_error(r.stderr)}")
+    if music and music.exists():
+        tmp = out.with_name("with_audio.mp4")
+        r2 = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(out), "-i", str(music),
+                             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                             "-b:a", "128k", "-shortest", str(tmp)],
+                            capture_output=True, text=True, timeout=900)
+        if r2.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            tmp.replace(out)
+        else:
+            LOG.warning("slideshow audio mux failed: %s", clean_error(r2.stderr))
+    return out
+
+
 def is_tiktok(url: str) -> bool:
     return "tiktok.com" in url or "tiktokv" in url
 
@@ -497,7 +545,7 @@ class Bot:
         if is_tiktok(url):
             final, _ = tiktok_resolve(url)
             if "/photo/" in final:
-                self.do_tiktok_photo(chat_id, final, status, reply_to)
+                self.offer_tiktok_photo(chat_id, final, status, reply_to)
                 return
         try:
             info = probe(url)
@@ -541,13 +589,19 @@ class Bot:
         except Exception:
             pass
         parts = data.split(":")
-        if len(parts) != 3:
+        if len(parts) != 3 or parts[0] not in ("d", "p"):
             return
         _, pid, what = parts
         with self.lock:
             job = self.pending.pop(pid, None)
         if not job:
             edit_message(chat_id, message_id, T["too_old"])
+            return
+        if job.get("kind") == "ttphoto":
+            if what == "v":
+                self.pool.submit(self.do_tiktok_video, chat_id, job["meta"], message_id, None)
+            else:
+                self.pool.submit(self.do_tiktok_images, chat_id, job["meta"], message_id, None)
             return
         kind = "video" if what == "v" else "audio"
         edit_message(chat_id, message_id, T["dl_video"] if kind == "video" else T["dl_audio"])
@@ -608,52 +662,115 @@ class Bot:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    def do_tiktok_photo(self, chat_id: int, url: str, status_id, reply_to) -> None:
-        work = WORK_DIR / uuid.uuid4().hex
+    def offer_tiktok_photo(self, chat_id: int, url: str, status_id, reply_to) -> None:
         try:
             meta = tiktok_post(url)
-            title = (meta.get("title") or "").strip()[:200]
-            author = meta.get("author") or ""
-            images = meta.get("images") or []
-            if images:
-                if status_id:
-                    edit_message(chat_id, status_id, T["dl_photos"].format(n=len(images)))
-                paths = download_images(images, work)
-                if not paths:
-                    raise DownloadError("الصور مش راضية تنزل من تيك توك")
-                head = f"🖼 {title}" if title else "🖼"
-                if author:
-                    head += f"\n@{author}"
-                if len(paths) > 1:
-                    head += f"\n{len(paths)} صور"
-                if status_id:
-                    edit_message(chat_id, status_id, T["up_photos"])
-                send_album(chat_id, paths, head, reply_to)
-                LOG.info("tiktok photo sent: %d images from %s", len(paths), url)
-            elif meta.get("video"):
-                if status_id:
-                    edit_message(chat_id, status_id, T["dl_video"])
-                path = download(url, "video", work)
-                caption = f"🎬 {title}" if title else "🎬"
-                send_media(chat_id, path, "video", caption, {"title": title, "duration": 0}, reply_to)
-                LOG.info("tiktok video sent from photo link: %s", url)
-            else:
-                raise DownloadError("البوست ده مفيهوش صور ولا فيديو")
-            if status_id:
-                edit_message(chat_id, status_id, T["done"])
         except DownloadError as e:
             LOG.warning("tiktok photo failed for %s: %s", url, e)
-            msg = f"{T['download_fail']}\n{e}"
+            msg = f"{T['probe_fail']}\n{e}"
             if status_id:
                 edit_message(chat_id, status_id, msg)
             else:
                 send_message(chat_id, msg)
-        except Exception as e:
-            LOG.exception("tiktok photo crashed")
-            if status_id:
-                edit_message(chat_id, status_id, f"{T['download_fail']}\n{str(e)[:300]}")
+            return
+        if not meta.get("images"):
+            if meta.get("video"):
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_video"])
+                self.pool.submit(self.do_download, chat_id, url, "video", {"title": meta.get("title") or ""}, status_id, reply_to)
             else:
-                send_message(chat_id, f"{T['download_fail']}\n{str(e)[:300]}")
+                msg = f"{T['probe_fail']}\nمش لاقي صور ولا فيديو في البوست ده"
+                if status_id:
+                    edit_message(chat_id, status_id, msg)
+                else:
+                    send_message(chat_id, msg)
+            return
+        pid = uuid.uuid4().hex[:8]
+        with self.lock:
+            self.pending[pid] = {"kind": "ttphoto", "url": url, "meta": meta,
+                                 "title": (meta.get("title") or "")[:120], "ts": time.time()}
+        keyboard = {"inline_keyboard": [[
+            {"text": T["btn_photos"], "callback_data": f"p:{pid}:i"},
+            {"text": T["btn_slideshow"], "callback_data": f"p:{pid}:v"},
+        ]]}
+        head = f"🖼 {(meta.get('title') or '').strip()[:200]}".strip()
+        text = f"{head}\n\n{T['choose_photos']}"
+        if status_id:
+            edit_message(chat_id, status_id, text, keyboard)
+        else:
+            send_message(chat_id, text, keyboard)
+
+    def do_tiktok_images(self, chat_id: int, meta: dict, status_id, reply_to) -> None:
+        work = WORK_DIR / uuid.uuid4().hex
+        try:
+            images = meta.get("images") or []
+            if status_id:
+                edit_message(chat_id, status_id, T["dl_photos"].format(n=len(images)))
+            paths = download_images(images, work)
+            if not paths:
+                raise DownloadError("الصور مش راضية تنزل من تيك توك")
+            head = f"🖼 {(meta.get('title') or '').strip()[:200]}".strip()
+            if meta.get("author"):
+                head += f"\n@{meta['author']}"
+            if len(paths) > 1:
+                head += f"\n{len(paths)} صور"
+            if status_id:
+                edit_message(chat_id, status_id, T["up_photos"])
+            send_album(chat_id, paths, head, reply_to)
+            LOG.info("tiktok images sent: %d from %s", len(paths), meta.get("url"))
+            if status_id:
+                edit_message(chat_id, status_id, T["done"])
+        except Exception as e:
+            LOG.exception("tiktok images failed")
+            msg = f"{T['download_fail']}\n{str(e)[:300]}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def do_tiktok_video(self, chat_id: int, meta: dict, status_id, reply_to) -> None:
+        work = WORK_DIR / uuid.uuid4().hex
+        try:
+            images = meta.get("images") or []
+            if status_id:
+                edit_message(chat_id, status_id, T["build_video"])
+            paths = download_images(images, work)
+            if not paths:
+                raise DownloadError("الصور مش راضية تنزل من تيك توك")
+            music_path = None
+            if meta.get("music"):
+                try:
+                    data, _ = http_get(meta["music"], timeout=90)
+                    if len(data) > 5000:
+                        music_path = work / "music.mp3"
+                        music_path.write_bytes(data)
+                except Exception as e:
+                    LOG.warning("tiktok music failed: %s", e)
+            video = build_slideshow(paths, music_path, work / "slideshow.mp4")
+            size = video.stat().st_size
+            if size > MAX_UPLOAD:
+                raise DownloadError(f"الفيديو طلع {human_size(size)}، أكبر من حد تليجرام")
+            title = (meta.get("title") or "").strip()[:200]
+            caption = f"🎬 {title}" if title else "🎬"
+            if not music_path:
+                caption += f"\n({T['no_music']})"
+            if status_id:
+                edit_message(chat_id, status_id, T["up_video"])
+            send_media(chat_id, video, "video", caption,
+                       {"title": title, "duration": max(1, round(len(paths) * 3))}, reply_to)
+            LOG.info("tiktok slideshow sent: %d images, %s bytes, music=%s",
+                     len(paths), size, bool(music_path))
+            if status_id:
+                edit_message(chat_id, status_id, T["done"])
+        except Exception as e:
+            LOG.exception("tiktok video failed")
+            msg = f"{T['download_fail']}\n{str(e)[:300]}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -726,9 +843,23 @@ def main() -> None:
     send_test = os.environ.get("SEND_TEST")
     if send_test:
         def _send_test():
-            chat_id, url = send_test.split(" ", 1)
-            LOG.info("send-test: handling %s for chat %s", url, chat_id)
-            Bot().handle_url(int(chat_id), url.strip())
+            bits = send_test.split(" ", 2)
+            if len(bits) == 3:
+                chat_id, mode, url = bits
+            else:
+                chat_id, mode, url = bits[0], "auto", bits[1]
+            chat_id = int(chat_id)
+            url = url.strip()
+            LOG.info("send-test: mode=%s url=%s chat=%s", mode, url, chat_id)
+            b = Bot()
+            if mode == "images":
+                meta = tiktok_post(url)
+                b.do_tiktok_images(chat_id, meta, None, None)
+            elif mode == "video":
+                meta = tiktok_post(url)
+                b.do_tiktok_video(chat_id, meta, None, None)
+            else:
+                b.handle_url(chat_id, url)
             LOG.info("send-test: finished")
         threading.Thread(target=_send_test, daemon=True).start()
     if not TOKEN:
