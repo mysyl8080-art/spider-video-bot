@@ -74,7 +74,7 @@ class FakeTelegram:
                     time.sleep(0.15)
                 return {"ok": True, "result": ups}
 
-            if method in ("sendVideo", "sendAudio", "sendDocument"):
+            if method in ("sendVideo", "sendAudio", "sendDocument", "sendPhoto", "sendMediaGroup"):
                 fname = None
                 m = re.search(rb'filename="([^"]+)"', raw)
                 if m:
@@ -84,7 +84,8 @@ class FakeTelegram:
                 if m2:
                     ctype_hdr = m2.group(1).decode()
                 self.media = {"method": method, "filename": fname, "ctype": ctype_hdr,
-                              "bytes": len(raw), "raw": raw}
+                              "bytes": len(raw), "raw": raw,
+                              "parts": raw.count(b'filename="')}
                 self.sent.append({"method": method, "filename": fname, "bytes": len(raw)})
                 return {"ok": True, "result": {"message_id": self._next_id()}}
 
