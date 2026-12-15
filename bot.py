@@ -279,6 +279,8 @@ def split_file(path: Path, dest: Path) -> list[Path]:
 # ---------------------------------------------------------------- sending
 def send_media(chat_id: int, path: Path, kind: str, caption: str, info: dict, reply_to=None) -> None:
     size = path.stat().st_size
+    if size > UPLOAD_LIMIT:
+        raise DownloadError(f"الملف حجمه {human_size(size)}، أكبر من حد تليجرام (٥٠ ميجا)")
     data = path.read_bytes()
     duration = info.get("duration") or media_duration(path) or None
     title = (info.get("title") or "الصوت")[:120]
@@ -492,6 +494,87 @@ def send_album(chat_id: int, paths: list[Path], caption: str, reply_to=None) -> 
         api("sendMediaGroup", fields, files, timeout=600)
 
 
+# ---------------------------------------------------------------- telegram posts
+def tme_parts(url: str):
+    m = re.search(r"t(?:elegram)?\.me/(?:s/)?([A-Za-z0-9_]{4,})/(\d+)", url)
+    if not m:
+        return None, None
+    return m.group(1), int(m.group(2))
+
+
+def is_telegram_post(url: str) -> bool:
+    return tme_parts(url)[0] is not None
+
+
+def tme_media(url: str) -> dict:
+    """Public channel post -> direct media, read from Telegram's own web preview."""
+    channel, post_id = tme_parts(url)
+    if not channel:
+        raise DownloadError("مش عارف أقرا اللينك ده")
+    html, _ = http_get(f"https://t.me/s/{channel}?before={post_id + 1}", timeout=45)
+    text = html.decode("utf-8", "replace")
+    block = re.search(r'data-post="%s/%d"(.*?)(?=data-post="|\Z)' % (re.escape(channel), post_id), text, re.S)
+    if not block:
+        raise DownloadError("مش لاقي البوست ده. لازم تكون قناة عامة والبوسط متاح على الويب")
+    body = block.group(1)
+    title = ""
+    tm = re.search(r'tgme_widget_message_text[^>]*>(.*?)</div>', body, re.S)
+    if tm:
+        title = re.sub(r"<[^>]+>", " ", tm.group(1))
+        title = re.sub(r"\s+", " ", title).strip()[:200]
+    videos = re.findall(r'<video[^>]+src="([^"]+)"', body)
+    if videos:
+        return {"video": videos[0], "images": [], "title": title, "url": url}
+    photos = re.findall(r"background-image:url\('([^']+)'\)", body)
+    if photos:
+        return {"video": None, "images": photos, "title": title, "url": url}
+    raise DownloadError("البوست ده مفيهوش فيديو ولا صور")
+
+
+# ---------------------------------------------------------------- generic page fallback
+def og_media(url: str) -> dict | None:
+    """Last resort: pull the media URL out of a page's own meta tags."""
+    try:
+        html, final = http_get(url, timeout=45)
+    except Exception as e:
+        LOG.info("og fetch failed for %s: %s", url, e)
+        return None
+    text = html.decode("utf-8", "replace")
+    def meta(*props):
+        for prop in props:
+            for pat in (rf'<meta[^>]+(?:property|name)="{prop}"[^>]+content="([^"]+)"',
+                        rf'<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{prop}"'):
+                m = re.search(pat, text, re.I)
+                if m:
+                    u = m.group(1).replace("&amp;", "&")
+                    if u.startswith("http"):
+                        return u
+        return None
+    video = meta("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream")
+    if not video:
+        m = re.search(r'"playAddr":"([^"]+)"|"video_url":"([^"]+)"|"contentUrl":"([^"]+)"', text)
+        if m:
+            video = next((g for g in m.groups() if g), None)
+            if video:
+                video = video.replace("\\u002F", "/").replace("\\/", "/")
+    image = meta("og:image:secure_url", "og:image")
+    if video:
+        return {"video": video, "images": [], "title": meta("og:title") or "", "url": final}
+    if image:
+        return {"video": None, "images": [image], "title": meta("og:title") or "", "url": final}
+    return None
+
+
+def download_direct(url: str, dest: Path, ext: str) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    data, _ = http_get(url, timeout=600)
+    if len(data) < 2048:
+        raise DownloadError("الملف جاي فاضي من السيرفر")
+    path = dest / f"direct.{ext}"
+    path.write_bytes(data)
+    return path
+
+
 # ---------------------------------------------------------------- bot
 class Bot:
     def __init__(self) -> None:
@@ -502,7 +585,7 @@ class Bot:
 
     # -- plumbing
     def run(self) -> None:
-        LOG.info("bot started (api=%s)", API_BASE)
+        LOG.info("bot started (api=%s, build=platform-support-v3)", API_BASE)
         while True:
             try:
                 res = api("getUpdates", {"offset": self.offset, "timeout": 30,
@@ -542,6 +625,9 @@ class Bot:
             status = send_message(chat_id, T["probing"], reply_to=reply_to).get("result", {}).get("message_id")
         except Exception:
             pass
+        if is_telegram_post(url):
+            self.pool.submit(self.do_telegram_post, chat_id, url, status, reply_to)
+            return
         if is_tiktok(url):
             final, _ = tiktok_resolve(url)
             if "/photo/" in final:
@@ -552,8 +638,11 @@ class Bot:
         except DownloadError as e:
             if is_tiktok(url):
                 LOG.info("yt-dlp refused %s (%s); trying the photo path", url, e)
-                self.do_tiktok_photo(chat_id, url, status, reply_to)
+                self.offer_tiktok_photo(chat_id, url, status, reply_to)
                 return
+            LOG.info("yt-dlp refused %s (%s); trying the page fallback", url, e)
+            self.do_page_fallback(chat_id, url, status, reply_to, str(e))
+            return
             msg = f"{T['probe_fail']}\n{e}"
             if status:
                 edit_message(chat_id, status, msg)
@@ -774,6 +863,106 @@ class Bot:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def do_telegram_post(self, chat_id: int, url: str, status_id, reply_to) -> None:
+        work = WORK_DIR / uuid.uuid4().hex
+        try:
+            media = tme_media(url)
+            title = (media.get("title") or "").strip()
+            if media.get("video"):
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_video"])
+                path = download_direct(media["video"], work, "mp4")
+                if status_id:
+                    edit_message(chat_id, status_id, T["up_video"])
+                send_media(chat_id, path, "video", f"🎬 {title}".strip(),
+                           {"title": title, "duration": 0}, reply_to)
+                LOG.info("telegram post sent: video %s bytes from %s", path.stat().st_size, url)
+            else:
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_photos"].format(n=len(media["images"])))
+                paths = []
+                for i, u in enumerate(media["images"]):
+                    try:
+                        data, _ = http_get(u, timeout=90)
+                        if len(data) > 1024:
+                            pth = work / f"img_{i:02d}.jpg"
+                            pth.write_bytes(data)
+                            paths.append(pth)
+                    except Exception as ex:
+                        LOG.warning("telegram image failed: %s", ex)
+                if not paths:
+                    raise DownloadError("الصور مش راضية تنزل")
+                if status_id:
+                    edit_message(chat_id, status_id, T["up_photos"])
+                send_album(chat_id, paths, f"🖼 {title}".strip(), reply_to)
+                LOG.info("telegram post sent: %d images from %s", len(paths), url)
+            if status_id:
+                edit_message(chat_id, status_id, T["done"])
+        except DownloadError as e:
+            LOG.warning("telegram post failed for %s: %s", url, e)
+            msg = f"{T['download_fail']}\n{e}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
+        except Exception as e:
+            LOG.exception("telegram post crashed")
+            if status_id:
+                edit_message(chat_id, status_id, f"{T['download_fail']}\n{str(e)[:300]}")
+            else:
+                send_message(chat_id, f"{T['download_fail']}\n{str(e)[:300]}")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def do_page_fallback(self, chat_id: int, url: str, status_id, reply_to, why: str) -> None:
+        work = WORK_DIR / uuid.uuid4().hex
+        try:
+            media = og_media(url)
+            if not media:
+                msg = f"{T['probe_fail']}\n{why}"
+                if status_id:
+                    edit_message(chat_id, status_id, msg)
+                else:
+                    send_message(chat_id, msg)
+                return
+            title = (media.get("title") or "").strip()[:200]
+            if media.get("video"):
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_video"])
+                path = download_direct(media["video"], work, "mp4")
+                if status_id:
+                    edit_message(chat_id, status_id, T["up_video"])
+                send_media(chat_id, path, "video", f"🎬 {title}".strip(),
+                           {"title": title, "duration": 0}, reply_to)
+                LOG.info("page fallback sent: video %s bytes from %s", path.stat().st_size, url)
+            else:
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_photos"].format(n=len(media["images"])))
+                paths = download_images(media["images"], work)
+                if not paths:
+                    raise DownloadError("الصور مش راضية تنزل")
+                if status_id:
+                    edit_message(chat_id, status_id, T["up_photos"])
+                send_album(chat_id, paths, f"🖼 {title}".strip(), reply_to)
+                LOG.info("page fallback sent: %d images from %s", len(paths), url)
+            if status_id:
+                edit_message(chat_id, status_id, T["done"])
+        except DownloadError as e:
+            LOG.warning("page fallback failed for %s: %s", url, e)
+            msg = f"{T['probe_fail']}\n{e}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
+        except Exception as e:
+            LOG.exception("page fallback crashed")
+            if status_id:
+                edit_message(chat_id, status_id, f"{T['download_fail']}\n{str(e)[:300]}")
+            else:
+                send_message(chat_id, f"{T['download_fail']}\n{str(e)[:300]}")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def _remember(self, url: str, info: dict) -> str:
         pid = uuid.uuid4().hex[:8]
         with self.lock:
@@ -840,6 +1029,30 @@ def main() -> None:
     selftest_url = os.environ.get("SELFTEST_URL")
     if selftest_url:
         threading.Thread(target=run_selftest, args=(selftest_url,), daemon=True).start()
+    probe_test = os.environ.get("PROBE_TEST")
+    if probe_test:
+        def _probe_test():
+            for line in probe_test.split("|"):
+                line = line.strip()
+                if not line:
+                    continue
+                name, _, u = line.partition(" ")
+                u = u.strip() or name
+                try:
+                    if is_telegram_post(u):
+                        m = tme_media(u)
+                        LOG.info("PLATFORM %s OK telegram-post video=%s images=%d", name, bool(m.get("video")), len(m.get("images") or []))
+                        continue
+                    if is_tiktok(u) and "/photo/" in u:
+                        m = tiktok_post(u)
+                        LOG.info("PLATFORM %s OK tiktok-photo images=%d music=%s", name, len(m.get("images") or []), bool(m.get("music")))
+                        continue
+                    info = probe(u)
+                    LOG.info("PLATFORM %s OK kind=%s title=%r formats=%d", name, pick_kind(info),
+                             (info.get("title") or "")[:60], len(info.get("formats") or []))
+                except Exception as e:
+                    LOG.warning("PLATFORM %s FAIL %s", name, str(e)[:220])
+        threading.Thread(target=_probe_test, daemon=True).start()
     send_test = os.environ.get("SEND_TEST")
     if send_test:
         def _send_test():
@@ -852,12 +1065,46 @@ def main() -> None:
             url = url.strip()
             LOG.info("send-test: mode=%s url=%s chat=%s", mode, url, chat_id)
             b = Bot()
+            if "|" in url and mode != "force":
+                for one in url.split("|"):
+                    LOG.info("send-test: --- %s", one.strip())
+                    b.handle_url(chat_id, one.strip())
+                    time.sleep(3)
+                LOG.info("send-test: finished")
+                return
             if mode == "images":
                 meta = tiktok_post(url)
                 b.do_tiktok_images(chat_id, meta, None, None)
             elif mode == "video":
                 meta = tiktok_post(url)
                 b.do_tiktok_video(chat_id, meta, None, None)
+            elif mode == "force":
+                ok, bad = [], []
+                for one in url.split("|"):
+                    one = one.strip()
+                    if not one:
+                        continue
+                    LOG.info("force-test: --- %s", one)
+                    try:
+                        if is_telegram_post(one):
+                            b.do_telegram_post(chat_id, one, None, None)
+                            ok.append(one)
+                            continue
+                        info = probe(one)
+                        kind = pick_kind(info)
+                        path = download(one, "audio" if kind == "audio" else "video", WORK_DIR / uuid.uuid4().hex)
+                        LOG.info("force-test downloaded %s bytes for %s", path.stat().st_size, one)
+                        send_media(chat_id, path, "audio" if kind == "audio" else "video",
+                                   f"✅ {(info.get('title') or '')[:80]}", info)
+                        ok.append(one)
+                        shutil.rmtree(path.parent, ignore_errors=True)
+                    except Exception as e:
+                        LOG.warning("force-test FAILED %s: %s", one, str(e)[:300])
+                        send_message(chat_id, f"❌ {one}\n{str(e)[:200]}")
+                        bad.append(one)
+                    time.sleep(2)
+                LOG.info("send-test summary: OK=%d %s | FAIL=%d %s", len(ok), ok, len(bad), bad)
+                return
             else:
                 b.handle_url(chat_id, url)
             LOG.info("send-test: finished")
