@@ -131,6 +131,15 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIsNotNone(offer, "bot did not explain the size limit")
         self.assertTrue(offer["buttons"], "no audio alternative offered")
 
+    def test_tiktok_photo_link_returns_images(self):
+        url = "https://www.tiktok.com/@ahmedkhamis12_/photo/7711119973669768455?_r=1&_t=ZS-9BedEgMawGv"
+        msg = {"message_id": 1, "chat": {"id": 7}, "text": url}
+        fake, media, proc = self._run([msg], wait=240)
+        self.assertIsNotNone(media, "no images came back for the tiktok photo link")
+        self.assertIn(media["method"], ("sendPhoto", "sendMediaGroup"))
+        self.assertGreater(media["bytes"], 20000)
+        self.assertIn(b"JFIF", media["raw"][:600] + media["raw"][-2000:] + media["raw"], "not a jpeg")
+
     def test_no_link_message(self):
         msg = {"message_id": 1, "chat": {"id": 7}, "text": "ازيك"}
         fake = fake_telegram.FakeTelegram(self.media_base, [msg])
