@@ -7,11 +7,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class FakeTelegram:
-    def __init__(self, media_base: str, script: list[dict]):
+    def __init__(self, media_base: str, script: list[dict], choice_index: int = 0):
         self.media_base = media_base
         self.script = script           # list of message payloads to deliver, in order
         self.sent = []                 # every non-update API call, in order
         self.choice = None             # callback_data captured from a reply_markup
+        self.choice_index = choice_index
         self.media = None              # last uploaded file
         self.message_id = 1000
         self.lock = threading.Lock()
@@ -102,7 +103,7 @@ class FakeTelegram:
                         for b in row:
                             buttons.append(b.get("callback_data"))
                     if buttons and not self.choice:
-                        self.choice = buttons[0]
+                        self.choice = buttons[min(self.choice_index, len(buttons) - 1)]
                 self.sent.append({"method": method, "text": payload.get("text"),
                                   "buttons": buttons})
                 return {"ok": True, "result": {"message_id": self._next_id()}}
