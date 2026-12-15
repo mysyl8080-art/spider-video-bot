@@ -50,6 +50,8 @@ T = {
     "dl_audio": "⏳ بنزّل الصوت…",
     "up_video": "📤 برفع الفيديو…",
     "up_audio": "📤 برفع الصوت…",
+    "dl_photos": "⏳ بنزّل {n} صور…",
+    "up_photos": "📤 برفع الصور…",
     "probe_fail": "❌ مقدرتش أفتح اللينك ده.",
     "too_big": "الفيديو حجمه {size}، وتليجرام بيسمح بحد أقصى {limit} للبوت.",
     "too_big_offer": "تحب أبعتهالك صوت MP3 بدل منه؟",
@@ -306,6 +308,142 @@ def send_media(chat_id: int, path: Path, kind: str, caption: str, info: dict, re
             [("document", path.name, data, "application/octet-stream")], timeout=600)
 
 
+# ---------------------------------------------------------------- tiktok photo posts
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def is_tiktok(url: str) -> bool:
+    return "tiktok.com" in url or "tiktokv" in url
+
+
+def http_get(url: str, timeout: int = 60, limit: int | None = None) -> tuple[bytes, str]:
+    req = urllib.request.Request(url, headers={
+        "User-Agent": BROWSER_UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.tiktok.com/",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return (r.read(limit) if limit else r.read()), r.geturl()
+
+
+def tiktok_resolve(url: str) -> tuple[str, str | None]:
+    """Follow short links / redirects and pull the numeric post id out."""
+    final = url
+    try:
+        _, final = http_get(url, timeout=30, limit=1)
+    except Exception:
+        pass
+    m = re.search(r"/(?:photo|video)/(\d+)", final) or re.search(r"/(\d{15,})", final)
+    return final, (m.group(1) if m else None)
+
+
+def _tt_from_page(url: str) -> dict | None:
+    """TikTok's own page embeds the post as JSON on some networks."""
+    try:
+        html, _ = http_get(url, timeout=40)
+    except Exception:
+        return None
+    m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+                  html.decode("utf-8", "replace"), re.S)
+    if not m:
+        return None
+    try:
+        scope = json.loads(m.group(1)).get("__DEFAULT_SCOPE__", {})
+    except Exception:
+        return None
+    item = (scope.get("webapp.video-detail") or {}).get("itemInfo", {}).get("itemStruct") or {}
+    post = item.get("imagePost") or {}
+    images = []
+    for img in post.get("images") or []:
+        urls = (img.get("imageURL") or {}).get("urlList") or []
+        if urls:
+            images.append(urls[0])
+    if not images:
+        return None
+    return {"title": item.get("desc") or "", "author": (item.get("author") or {}).get("uniqueId") or "",
+            "images": images, "video": None, "music": None}
+
+
+def _tt_from_tikwm(url: str) -> dict:
+    """Public resolver used when TikTok's page hides the data."""
+    api = "https://www.tikwm.com/api/?url=" + urllib.parse.quote(url, safe="")
+    body, _ = http_get(api, timeout=60)
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        raise DownloadError("رد تيك توك غير مفهوم") from None
+    if payload.get("code") not in (0, None):
+        raise DownloadError(str(payload.get("msg") or "تيك توك رفض الطلب")[:200])
+    d = payload.get("data") or {}
+    images = []
+    for img in d.get("images") or []:
+        images.append(img if str(img).startswith("http") else "https://www.tikwm.com" + str(img))
+    video = None
+    if not images:
+        play = d.get("play")
+        if play:
+            video = play if str(play).startswith("http") else "https://www.tikwm.com" + str(play)
+    music = (d.get("music_info") or {}).get("play") or d.get("music")
+    if music and not str(music).startswith("http"):
+        music = "https://www.tikwm.com" + str(music)
+    return {"title": d.get("title") or "", "author": (d.get("author") or {}).get("unique_id") or "",
+            "images": images, "video": video, "music": music}
+
+
+def tiktok_post(url: str) -> dict:
+    final, iid = tiktok_resolve(url)
+    meta = _tt_from_page(final)
+    if not meta:
+        meta = _tt_from_tikwm(final)
+    if not meta.get("images") and not meta.get("video"):
+        raise DownloadError("مش لاقي صور ولا فيديو في البوست ده")
+    meta["url"] = final
+    return meta
+
+
+def download_images(urls: list[str], dest: Path) -> list[Path]:
+    dest.mkdir(parents=True, exist_ok=True)
+    out = []
+    for i, u in enumerate(urls):
+        try:
+            data, _ = http_get(u, timeout=90)
+        except Exception as e:
+            LOG.warning("image %d failed: %s", i, e)
+            continue
+        if len(data) < 1024:
+            continue
+        path = dest / f"img_{i:02d}.jpg"
+        path.write_bytes(data)
+        out.append(path)
+    return out
+
+
+def send_album(chat_id: int, paths: list[Path], caption: str, reply_to=None) -> None:
+    """Send 1 photo, or 2+ as albums of at most 10."""
+    if len(paths) == 1:
+        fields = {"chat_id": chat_id, "caption": caption[:1000]}
+        if reply_to:
+            fields["reply_to_message_id"] = reply_to
+        api("sendPhoto", fields, [("photo", paths[0].name, paths[0].read_bytes(), "image/jpeg")], timeout=300)
+        return
+    for start in range(0, len(paths), 10):
+        chunk = paths[start:start + 10]
+        media, files = [], []
+        for i, p in enumerate(chunk):
+            key = f"p{i}"
+            entry = {"type": "photo", "media": f"attach://{key}"}
+            if start == 0 and i == 0:
+                entry["caption"] = caption[:1000]
+            media.append(entry)
+            files.append((key, p.name, p.read_bytes(), "image/jpeg"))
+        fields = {"chat_id": chat_id, "media": json.dumps(media)}
+        if reply_to:
+            fields["reply_to_message_id"] = reply_to
+        api("sendMediaGroup", fields, files, timeout=600)
+
+
 # ---------------------------------------------------------------- bot
 class Bot:
     def __init__(self) -> None:
@@ -356,9 +494,18 @@ class Bot:
             status = send_message(chat_id, T["probing"], reply_to=reply_to).get("result", {}).get("message_id")
         except Exception:
             pass
+        if is_tiktok(url):
+            final, _ = tiktok_resolve(url)
+            if "/photo/" in final:
+                self.do_tiktok_photo(chat_id, final, status, reply_to)
+                return
         try:
             info = probe(url)
         except DownloadError as e:
+            if is_tiktok(url):
+                LOG.info("yt-dlp refused %s (%s); trying the photo path", url, e)
+                self.do_tiktok_photo(chat_id, url, status, reply_to)
+                return
             msg = f"{T['probe_fail']}\n{e}"
             if status:
                 edit_message(chat_id, status, msg)
@@ -461,6 +608,55 @@ class Bot:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def do_tiktok_photo(self, chat_id: int, url: str, status_id, reply_to) -> None:
+        work = WORK_DIR / uuid.uuid4().hex
+        try:
+            meta = tiktok_post(url)
+            title = (meta.get("title") or "").strip()[:200]
+            author = meta.get("author") or ""
+            images = meta.get("images") or []
+            if images:
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_photos"].format(n=len(images)))
+                paths = download_images(images, work)
+                if not paths:
+                    raise DownloadError("الصور مش راضية تنزل من تيك توك")
+                head = f"🖼 {title}" if title else "🖼"
+                if author:
+                    head += f"\n@{author}"
+                if len(paths) > 1:
+                    head += f"\n{len(paths)} صور"
+                if status_id:
+                    edit_message(chat_id, status_id, T["up_photos"])
+                send_album(chat_id, paths, head, reply_to)
+                LOG.info("tiktok photo sent: %d images from %s", len(paths), url)
+            elif meta.get("video"):
+                if status_id:
+                    edit_message(chat_id, status_id, T["dl_video"])
+                path = download(url, "video", work)
+                caption = f"🎬 {title}" if title else "🎬"
+                send_media(chat_id, path, "video", caption, {"title": title, "duration": 0}, reply_to)
+                LOG.info("tiktok video sent from photo link: %s", url)
+            else:
+                raise DownloadError("البوست ده مفيهوش صور ولا فيديو")
+            if status_id:
+                edit_message(chat_id, status_id, T["done"])
+        except DownloadError as e:
+            LOG.warning("tiktok photo failed for %s: %s", url, e)
+            msg = f"{T['download_fail']}\n{e}"
+            if status_id:
+                edit_message(chat_id, status_id, msg)
+            else:
+                send_message(chat_id, msg)
+        except Exception as e:
+            LOG.exception("tiktok photo crashed")
+            if status_id:
+                edit_message(chat_id, status_id, f"{T['download_fail']}\n{str(e)[:300]}")
+            else:
+                send_message(chat_id, f"{T['download_fail']}\n{str(e)[:300]}")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def _remember(self, url: str, info: dict) -> str:
         pid = uuid.uuid4().hex[:8]
         with self.lock:
@@ -527,6 +723,14 @@ def main() -> None:
     selftest_url = os.environ.get("SELFTEST_URL")
     if selftest_url:
         threading.Thread(target=run_selftest, args=(selftest_url,), daemon=True).start()
+    send_test = os.environ.get("SEND_TEST")
+    if send_test:
+        def _send_test():
+            chat_id, url = send_test.split(" ", 1)
+            LOG.info("send-test: handling %s for chat %s", url, chat_id)
+            Bot().handle_url(int(chat_id), url.strip())
+            LOG.info("send-test: finished")
+        threading.Thread(target=_send_test, daemon=True).start()
     if not TOKEN:
         LOG.error("BOT_TOKEN is not set. Waiting; set it and restart the service.")
         threading.Thread(target=health_server, daemon=True).start()
