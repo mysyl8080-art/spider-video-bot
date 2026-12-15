@@ -1032,6 +1032,7 @@ def main() -> None:
     probe_test = os.environ.get("PROBE_TEST")
     if probe_test:
         def _probe_test():
+            time.sleep(20)
             for line in probe_test.split("|"):
                 line = line.strip()
                 if not line:
