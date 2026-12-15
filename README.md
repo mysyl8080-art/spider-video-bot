@@ -14,6 +14,12 @@ Telegram bot: send a link (or forward a message containing one) and get the medi
 
 ffmpeg must be on PATH.
 
+## YouTube
+
+YouTube refuses plain yt-dlp requests from datacenter IPs ("Sign in to confirm you're not a bot").
+The image runs the bgutil PO-token provider (Node, port 4416) next to the bot; with it, yt-dlp
+gets valid proof-of-origin tokens and YouTube works without cookies.
+
 ## Environment
 
 | variable | default | meaning |
