@@ -94,6 +94,23 @@ def human_size(n: float) -> str:
     return f"{n:.1f} جيجا"
 
 
+def estimated_size(info: dict) -> int | None:
+    """Best guess at the final video size, so we only pre-download small ones."""
+    best = None
+    for f in info.get("formats") or []:
+        if f.get("vcodec") in (None, "none"):
+            continue
+        sz = f.get("filesize") or f.get("filesize_approx")
+        if sz and (best is None or sz < best):
+            best = sz
+    if best is None and info.get("filesize"):
+        best = info.get("filesize")
+    return int(best) if best else None
+
+
+PREWARM_LIMIT = 25 * 1024 * 1024
+
+
 def pick_kind(info: dict) -> str:
     """Return 'both', 'video' or 'audio' for a yt-dlp info dict."""
     formats = info.get("formats") or []
@@ -229,6 +246,14 @@ def _client_args(client) -> list[str]:
 
 
 def probe(url: str) -> dict:
+    t0 = time.time()
+    try:
+        return _probe_inner(url)
+    finally:
+        LOG.info("timing: probe %.1fs for %s", time.time() - t0, url[:60])
+
+
+def _probe_inner(url: str) -> dict:
     if is_youtube(url):
         last = None
         order = ([YT_CLIENT_OK] if YT_CLIENT_OK else []) + [c for c in YT_CLIENTS if c != YT_CLIENT_OK]
@@ -285,8 +310,9 @@ def _probe_once(url: str, client=None) -> dict:
 
 
 def download(url: str, kind: str, dest: Path, bitrate: int | None = None) -> Path:
+    t0 = time.time()
     dest.mkdir(parents=True, exist_ok=True)
-    cmd = ytdlp() + ["--no-playlist", "--newline"] + _ytdlp_common()
+    cmd = ytdlp() + ["--no-playlist", "--newline", "-N", "8"] + _ytdlp_common()
     if is_youtube(url):
         cmd += _client_args(YT_CLIENT_OK)
     cmd += ["-o", str(dest / "media.%(ext)s")]
@@ -305,7 +331,9 @@ def download(url: str, kind: str, dest: Path, bitrate: int | None = None) -> Pat
     files = [f for f in dest.iterdir() if f.is_file() and f.suffix not in (".part", ".ytdl")]
     if not files:
         raise DownloadError("مفيش ملف نزل")
-    return max(files, key=lambda f: f.stat().st_size)
+    best = max(files, key=lambda f: f.stat().st_size)
+    LOG.info("timing: download %.1fs (%d bytes, kind=%s)", time.time() - t0, best.stat().st_size, kind)
+    return best
 
 
 def media_duration(path: Path) -> int:
@@ -359,9 +387,10 @@ def send_media(chat_id: int, path: Path, kind: str, caption: str, info: dict, re
     else:
         mime = "application/octet-stream"
         method, field = "sendDocument", "document"
+    t0 = time.time()
     try:
         api(method, fields, [(field, path.name, data, mime)], timeout=600)
-        LOG.info("sent %s %s (%d bytes) to %s", method, path.name, size, chat_id)
+        LOG.info("sent %s %s (%d bytes) to %s in %.1fs", method, path.name, size, chat_id, time.time() - t0)
     except DownloadError as e:
         LOG.warning("%s failed (%s); falling back to document", method, e)
         api("sendDocument", {"chat_id": chat_id, "caption": caption[:1000]},
@@ -686,6 +715,23 @@ class Bot:
             if "/photo/" in final:
                 self.offer_tiktok_photo(chat_id, final, status, reply_to)
                 return
+        # ask straight away and probe in the background, so the buttons appear instantly
+        t_choice = time.time()
+        pid = uuid.uuid4().hex[:8]
+        future = self.pool.submit(probe, url)
+        with self.lock:
+            self.pending[pid] = {"kind": "link", "url": url, "future": future, "ts": time.time()}
+        keyboard = {"inline_keyboard": [[
+            {"text": T["btn_video"], "callback_data": f"d:{pid}:v"},
+            {"text": T["btn_audio"], "callback_data": f"d:{pid}:a"},
+        ]]}
+        if status:
+            edit_message(chat_id, status, T["choose"], keyboard)
+        else:
+            send_message(chat_id, T["choose"], keyboard)
+        LOG.info("timing: choice shown in %.2fs for %s", time.time() - t_choice, url[:60])
+        self.pool.submit(self._fill_title, chat_id, status, future, pid, url)
+        return
         try:
             info = probe(url)
         except DownloadError as e:
@@ -747,6 +793,30 @@ class Bot:
         if not job:
             edit_message(chat_id, message_id, T["too_old"])
             return
+        if job.get("kind") == "link":
+            kind = "video" if what == "v" else "audio"
+            edit_message(chat_id, message_id, T["dl_video"] if kind == "video" else T["dl_audio"])
+            def _run():
+                try:
+                    info = job["future"].result(timeout=240)
+                except Exception as e:
+                    LOG.warning("probe failed before download: %s", str(e)[:200])
+                    msg = T["yt_busy"] if is_youtube(job["url"]) else f"{T['probe_fail']}\n{str(e)[:200]}"
+                    edit_message(chat_id, message_id, msg)
+                    return
+                prepared = None
+                if kind == "video" and job.get("prewarm"):
+                    try:
+                        prepared = job["prewarm"].result(timeout=600)
+                        LOG.info("prewarm: reused %s (%d bytes)", prepared.name, prepared.stat().st_size)
+                    except Exception as e:
+                        LOG.warning("prewarm unusable: %s", str(e)[:150])
+                        prepared = None
+                if prepared is None and job.get("prewarm_dir"):
+                    shutil.rmtree(job["prewarm_dir"], ignore_errors=True)
+                self.do_download(chat_id, job["url"], kind, info, message_id, None, prepared)
+            self.pool.submit(_run)
+            return
         if job.get("kind") == "ttphoto":
             if what == "v":
                 self.pool.submit(self.do_tiktok_video, chat_id, job["meta"], message_id, None)
@@ -757,10 +827,13 @@ class Bot:
         edit_message(chat_id, message_id, T["dl_video"] if kind == "video" else T["dl_audio"])
         self.pool.submit(self.do_download, chat_id, job["url"], kind, job["info"], message_id, None)
 
-    def do_download(self, chat_id: int, url: str, kind: str, info: dict, status_id, reply_to) -> None:
-        work = WORK_DIR / uuid.uuid4().hex
+    def do_download(self, chat_id: int, url: str, kind: str, info: dict, status_id, reply_to, prepared: Path | None = None) -> None:
+        if kind == "video" and pick_kind(info) == "audio":
+            kind = "audio"
+            prepared = None
+        work = prepared.parent if prepared else WORK_DIR / uuid.uuid4().hex
         try:
-            path = download(url, kind, work)
+            path = prepared if prepared else download(url, kind, work)
             size = path.stat().st_size
             title = (info.get("title") or "الملف")[:120]
             if kind == "video" and size > MAX_UPLOAD:
@@ -1023,6 +1096,44 @@ class Bot:
                 send_message(chat_id, f"{T['download_fail']}\n{str(e)[:300]}")
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    def _prewarm(self, pid, url, info) -> None:
+        """Download the video in the background while he decides, for small ones only."""
+        if pick_kind(info) == "audio":
+            return
+        size = estimated_size(info)
+        if size and size > PREWARM_LIMIT:
+            return
+        if size is None and (info.get("duration") or 0) > 300:
+            return
+        with self.lock:
+            job = self.pending.get(pid)
+            if not job:
+                return
+            work = WORK_DIR / ("pre_" + pid)
+            job["prewarm_dir"] = work
+            job["prewarm"] = self.pool.submit(download, url, "video", work)
+        LOG.info("prewarm: started for %s (est %s bytes)", url[:60], size)
+
+    def _fill_title(self, chat_id: int, status_id, future, pid=None, url=None) -> None:
+        if not status_id:
+            return
+        try:
+            info = future.result(timeout=180)
+        except Exception as e:
+            LOG.warning("probe failed for the choice message: %s", str(e)[:200])
+            edit_message(chat_id, status_id, f"{T['probe_fail']}\n{str(e)[:200]}")
+            return
+        if pid and url:
+            try:
+                self._prewarm(pid, url, info)
+            except Exception as e:
+                LOG.warning("prewarm setup failed: %s", str(e)[:120])
+        title = (info.get("title") or "").strip()[:150]
+        kind = pick_kind(info)
+        label = {"audio": "🎵", "video": "🎬"}.get(kind, "🎬")
+        text = f"{label} {title}\n\n{T['choose']}" if title else T["choose"]
+        edit_message(chat_id, status_id, text)
 
     def _remember(self, url: str, info: dict) -> str:
         pid = uuid.uuid4().hex[:8]
