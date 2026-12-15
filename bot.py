@@ -232,16 +232,36 @@ def probe(url: str) -> dict:
     if is_youtube(url):
         last = None
         order = ([YT_CLIENT_OK] if YT_CLIENT_OK else []) + [c for c in YT_CLIENTS if c != YT_CLIENT_OK]
-        for client in order:
-            try:
-                info = _probe_once(url, client)
-                globals()["YT_CLIENT_OK"] = client
-                return info
-            except DownloadError as e:
-                last = e
-                LOG.info("youtube client %s refused: %s", client, str(e)[:110])
+        for attempt in range(2):
+            for client in order:
+                try:
+                    info = _probe_once(url, client)
+                    globals()["YT_CLIENT_OK"] = client
+                    return info
+                except DownloadError as e:
+                    last = e
+                    LOG.info("youtube client %s refused: %s", client, str(e)[:110])
+            if attempt == 0:
+                LOG.info("youtube: all clients refused, refreshing the token provider and retrying once")
+                restart_pot_provider()
+                time.sleep(10)
         raise last or DownloadError("يوتيوب رفض الطلب")
     return _probe_once(url, None)
+
+
+def restart_pot_provider() -> None:
+    """Restart the PO-token provider so the next attempt uses a fresh session."""
+    server = "/opt/bgutil/server/build/main.js"
+    if not os.path.exists(server):
+        return
+    try:
+        subprocess.run(["pkill", "-f", "bgutil"], capture_output=True, timeout=20)
+        time.sleep(2)
+        subprocess.Popen(["node", server, "--port", "4416"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(6)
+    except Exception as e:
+        LOG.warning("pot provider restart failed: %s", str(e)[:150])
 
 
 def _probe_once(url: str, client=None) -> dict:
