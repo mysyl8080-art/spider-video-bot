@@ -64,6 +64,7 @@ T = {
     "audio_too_big": "الصوت حجمه {size} وده أكبر من حد تليجرام، هبعته على أجزاء.",
     "too_old": "الاختيار ده انتهى، ابعت اللينك تاني.",
     "download_fail": "❌ التحميل فشل.",
+    "yt_busy": "❌ يوتيوب رفض الطلب من السيرفر دلوقتي. جرّب تاني بعد دقيقة.",
     "done": "✅",
     "busy": "⏳ عندك تحميل شغال، استنى لما يخلص.",
 }
@@ -213,8 +214,38 @@ def _ytdlp_common() -> list[str]:
     return args
 
 
+YT_CLIENTS = ["default", "tv", "android_vr", "web_embedded", "ios"]
+YT_CLIENT_OK = None
+
+
+def is_youtube(url: str) -> bool:
+    return "youtube.com" in url or "youtu.be" in url
+
+
+def _client_args(client) -> list[str]:
+    if not client or client == "default":
+        return []
+    return ["--extractor-args", f"youtube:player_client={client}"]
+
+
 def probe(url: str) -> dict:
-    cmd = ytdlp() + ["-J", "--no-playlist"] + _ytdlp_common() + [url]
+    if is_youtube(url):
+        last = None
+        order = ([YT_CLIENT_OK] if YT_CLIENT_OK else []) + [c for c in YT_CLIENTS if c != YT_CLIENT_OK]
+        for client in order:
+            try:
+                info = _probe_once(url, client)
+                globals()["YT_CLIENT_OK"] = client
+                return info
+            except DownloadError as e:
+                last = e
+                LOG.info("youtube client %s refused: %s", client, str(e)[:110])
+        raise last or DownloadError("يوتيوب رفض الطلب")
+    return _probe_once(url, None)
+
+
+def _probe_once(url: str, client=None) -> dict:
+    cmd = ytdlp() + ["-J", "--no-playlist"] + _ytdlp_common() + _client_args(client) + [url]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -236,6 +267,8 @@ def probe(url: str) -> dict:
 def download(url: str, kind: str, dest: Path, bitrate: int | None = None) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     cmd = ytdlp() + ["--no-playlist", "--newline"] + _ytdlp_common()
+    if is_youtube(url):
+        cmd += _client_args(YT_CLIENT_OK)
     cmd += ["-o", str(dest / "media.%(ext)s")]
     if kind == "audio":
         cmd += ["-x", "--audio-format", "mp3"]
@@ -636,6 +669,14 @@ class Bot:
         try:
             info = probe(url)
         except DownloadError as e:
+            if is_youtube(url):
+                LOG.warning("youtube refused %s: %s", url, str(e)[:200])
+                msg = T["yt_busy"]
+                if status:
+                    edit_message(chat_id, status, msg)
+                else:
+                    send_message(chat_id, msg)
+                return
             if is_tiktok(url):
                 LOG.info("yt-dlp refused %s (%s); trying the photo path", url, e)
                 self.offer_tiktok_photo(chat_id, url, status, reply_to)
@@ -736,7 +777,7 @@ class Bot:
                 edit_message(chat_id, status_id, T["done"])
         except DownloadError as e:
             LOG.warning("download failed for %s: %s", url, e)
-            msg = f"{T['download_fail']}\n{e}"
+            msg = T["yt_busy"] if is_youtube(url) else f"{T['download_fail']}\n{e}"
             if status_id:
                 edit_message(chat_id, status_id, msg)
             else:
