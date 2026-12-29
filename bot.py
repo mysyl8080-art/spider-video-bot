@@ -680,6 +680,15 @@ class Bot:
         self.lock = threading.Lock()
 
     # -- plumbing
+    def handle_update(self, upd: dict) -> None:
+        try:
+            if "message" in upd:
+                self.on_message(upd["message"])
+            elif "callback_query" in upd:
+                self.on_callback(upd["callback_query"])
+        except Exception:
+            LOG.exception("update failed: %s", upd.get("update_id"))
+
     def run(self) -> None:
         LOG.info("bot started (api=%s, build=platform-support-v3)", API_BASE)
         while True:
@@ -693,13 +702,7 @@ class Bot:
                 continue
             for upd in res.get("result", []):
                 self.offset = upd["update_id"] + 1
-                try:
-                    if "message" in upd:
-                        self.on_message(upd["message"])
-                    elif "callback_query" in upd:
-                        self.on_callback(upd["callback_query"])
-                except Exception:
-                    LOG.exception("update failed: %s", upd.get("update_id"))
+                self.handle_update(upd)
 
     # -- handlers
     def on_message(self, msg: dict) -> None:
@@ -1158,19 +1161,39 @@ class Bot:
 
 
 # ---------------------------------------------------------------- extras
-def health_server() -> None:
+def health_server(bot: "Bot | None" = None) -> None:
     port = os.environ.get("PORT")
     if not port:
         return
+    secret = os.environ.get("WEBHOOK_SECRET", "")
 
     class H(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            body = b"ok"
-            self.send_response(200)
+        def _plain(self, body: bytes, code: int = 200) -> None:
+            self.send_response(code)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            self._plain(b"ok")
+
+        def do_POST(self):  # noqa: N802
+            if not self.path.startswith("/webhook"):
+                self._plain(b"no", 404)
+                return
+            if secret and self.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+                self._plain(b"no", 403)
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                upd = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                self._plain(b"bad", 400)
+                return
+            self._plain(b"ok")
+            if bot is not None:
+                bot.handle_update(upd)
 
         def log_message(self, *a):
             pass
@@ -1325,10 +1348,25 @@ def main() -> None:
         threading.Thread(target=health_server, daemon=True).start()
         while True:
             time.sleep(60)
-    threading.Thread(target=health_server, daemon=True).start()
+    bot = Bot()
+    threading.Thread(target=health_server, args=(bot,), daemon=True).start()
     threading.Thread(target=ytdlp_updater, daemon=True).start()
     threading.Thread(target=pot_watchdog, daemon=True).start()
-    Bot().run()
+    webhook = os.environ.get("WEBHOOK_URL", "").rstrip("/")
+    if webhook:
+        params = {"url": f"{webhook}/webhook",
+                  "allowed_updates": ["message", "callback_query"],
+                  "drop_pending_updates": False}
+        if os.environ.get("WEBHOOK_SECRET"):
+            params["secret_token"] = os.environ["WEBHOOK_SECRET"]
+        try:
+            api("setWebhook", params)
+            LOG.info("webhook set to %s/webhook", webhook)
+        except Exception as e:
+            LOG.error("setWebhook failed: %s", e)
+        while True:
+            time.sleep(3600)
+    bot.run()
 
 
 if __name__ == "__main__":
