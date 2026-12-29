@@ -20,11 +20,19 @@ YouTube refuses plain yt-dlp requests from datacenter IPs ("Sign in to confirm y
 The image runs the bgutil PO-token provider (Node, port 4416) next to the bot; with it, yt-dlp
 gets valid proof-of-origin tokens and YouTube works without cookies.
 
+## Modes
+
+With `WEBHOOK_URL` set the bot registers a Telegram webhook and serves `POST /webhook` on `$PORT`
+(this is how it runs on a free web host that sleeps when idle: Telegram's own request wakes it).
+Without it, the bot long-polls Telegram as before.
+
 ## Environment
 
 | variable | default | meaning |
 | --- | --- | --- |
 | `BOT_TOKEN` | none | BotFather token. Without it the process idles instead of crashing. |
+| `WEBHOOK_URL` | none | public base URL; enables webhook mode |
+| `WEBHOOK_SECRET` | none | secret token checked on every webhook call |
 | `WORK_DIR` | `/tmp/dlbot` | scratch space for downloads |
 | `WORKERS` | `3` | parallel downloads |
 | `YTDLP_AUTOUPDATE` | `1` | `0` disables the 6-hourly yt-dlp upgrade |
