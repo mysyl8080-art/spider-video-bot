@@ -1364,6 +1364,19 @@ def main() -> None:
             LOG.info("webhook set to %s/webhook", webhook)
         except Exception as e:
             LOG.error("setWebhook failed: %s", e)
+        def _self_ping() -> None:
+            # Free hosts spin down when no inbound HTTP arrives. A request to our
+            # own public URL counts as inbound, so this keeps the bot awake.
+            time.sleep(120)
+            while True:
+                try:
+                    with urllib.request.urlopen(webhook + "/", timeout=90) as r:
+                        LOG.info("keepalive ping %s", getattr(r, "status", "ok"))
+                except Exception as e:
+                    LOG.warning("keepalive ping failed: %s", e)
+                time.sleep(600)
+
+        threading.Thread(target=_self_ping, daemon=True).start()
         while True:
             time.sleep(3600)
     bot.run()
