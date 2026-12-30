@@ -1367,9 +1367,20 @@ def main() -> None:
         def _self_ping() -> None:
             # Free hosts spin down when no inbound HTTP arrives. A request to our
             # own public URL counts as inbound, so this keeps the bot awake.
+            # Only during waking hours (09:00-01:00 Cairo) so the free instance
+            # hours last; overnight the host may sleep and the first message
+            # pays a short cold start.
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+
+            tz = ZoneInfo("Africa/Cairo")
             time.sleep(120)
             while True:
                 try:
+                    hour = datetime.now(tz).hour
+                    if 1 <= hour < 9:
+                        time.sleep(600)
+                        continue
                     with urllib.request.urlopen(webhook + "/", timeout=90) as r:
                         LOG.info("keepalive ping %s", getattr(r, "status", "ok"))
                 except Exception as e:
