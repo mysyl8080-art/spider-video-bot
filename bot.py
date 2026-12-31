@@ -1178,6 +1178,14 @@ def health_server(bot: "Bot | None" = None) -> None:
         def do_GET(self):  # noqa: N802
             self._plain(b"ok")
 
+        def do_HEAD(self):  # noqa: N802
+            # Uptime pingers use HEAD so a cold-start page cannot blow their
+            # response-size limit; answer with headers only.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+
         def do_POST(self):  # noqa: N802
             if not self.path.startswith("/webhook"):
                 self._plain(b"no", 404)
